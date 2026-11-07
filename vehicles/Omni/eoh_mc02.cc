@@ -1022,7 +1022,7 @@ void RM_RTOS_Default_Task(const void* args) {
       }
     }
 
-    // Auto-spin while keyboard R is held with swr == DOWN (remote wheel dial is broken / ignored).
+    // Auto-spin on swr == DOWN (remote wheel dial is broken / ignored).
     // With live referee buffer data the spin asks for the wheel-speed cap and the power
     // governor below holds the chassis at the referee's limit; without it (bench, no
     // referee) nothing bounds the power, so spin stays at a moderate speed.
@@ -1030,14 +1030,14 @@ void RM_RTOS_Default_Task(const void* args) {
         chassis_buffer_received && HAL_GetTick() - chassis_buffer_rx_ms <= 500;
     constexpr float SPIN_WHEEL_LIMIT = 40.0f;
     const float AUTO_SPIN_SPEED = buffer_fresh ? SPIN_WHEEL_LIMIT : 20.0f;  // wheel rad/s
-    // Spin while R is held with swr DOWN; releasing either coasts down at the release rate.
-    const bool spin_requested = dbus->swr == remote::DOWN && dbus->keyboard.bit.R;
+    // Spin while swr is DOWN; leaving DOWN coasts down at the release rate.
+    const bool spin_requested = dbus->swr == remote::DOWN;
     // Fixed-rate spin entry/release (wheel rad/s^2) and incremental view-offset changes.
     const float spin_goal = spin_requested ? AUTO_SPIN_SPEED : 0.0f;
     const float spin_step = (spin_requested ? 40.0f : 80.0f) * dt;  // release: 40 -> 0 in 0.5 s
     spin_speed_smoothed += clip<float>(spin_goal - spin_speed_smoothed, -spin_step, spin_step);
-    // The offset stays while the coast-down is above half spin speed, so a quick R
-    // re-press does not shift the view again; it is removed once the spin has mostly died.
+    // The offset stays while the coast-down is above half spin speed, so flicking swr
+    // back to DOWN does not shift the view again; it is removed once the spin has mostly died.
     const bool keep_view_offset = spin_requested || spin_speed_smoothed > 0.5f * AUTO_SPIN_SPEED;
     const float view_goal = keep_view_offset ? DEG2RAD(15.0f) : 0.0f;
     const float view_step = DEG2RAD(125.0f) * dt;  // full 15-degree offset in 0.12 s
@@ -1342,7 +1342,7 @@ void RM_RTOS_Default_Task(const void* args) {
     // - Prevents +/-16384 full-current saturation and 900 rad/s wild oscillation.
     // - At omega=0, delivers 3100 counts breakaway kick immediately.
     // - In steady state, locks right onto 80 rad/s with ~1100 counts.
-    // Feeder triggered by Mouse Left Click or Keyboard F / E (R toggles spin)
+    // Feeder triggered by Mouse Left Click or Keyboard F / E
     // Dial firing disabled until actual center/direction is measured on this DT7.
     bool feeder_requested = dbus->mouse.l ||
                             dbus->keyboard.bit.F ||

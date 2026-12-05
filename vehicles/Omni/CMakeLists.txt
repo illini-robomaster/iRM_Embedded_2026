@@ -44,6 +44,14 @@ irm_add_arm_executable(eoh_infant
     TARGET DM_MC_02
     SOURCES eoh_mc02.cc)
 
+# Same firmware with only the gimbal (yaw 6020 + pitch 4310) driven: chassis,
+# flywheels and feeder get zero current and spin is disabled. For bench and
+# vision tests.
+irm_add_arm_executable(eoh_gimbal_only
+    TARGET DM_MC_02
+    SOURCES eoh_mc02.cc)
+target_compile_definitions(eoh_gimbal_only.elf PRIVATE OMNI_GIMBAL_ONLY=1)
+
 irm_add_arm_executable(dbus_keymouse_mc02
     TARGET DM_MC_02
     SOURCES dbus_keymouse_mc02.cc)

@@ -45,6 +45,7 @@
 #include "main.h"
 #include "mouse_gimbal_step.h"
 #include "motor.h"
+#include "native_aim_can_protocol.h"
 #include "protocol.h"
 #include "spi.h"
 #include "usart.h"
@@ -58,6 +59,14 @@
 
 // Mouse -> gimbal scaling, per-iteration clamp and the "apply or drop" policy live
 // in mouse_gimbal_step.h so they can be regression tested on the host.
+
+// Gimbal-only build (target eoh_gimbal_only): yaw/pitch from the sticks, mouse and
+// vision autoaim stay as they are; the chassis, flywheels and feeder get zero current
+// and spin is disabled, so a bench test can never move the robot or fire.
+#ifndef OMNI_GIMBAL_ONLY
+#define OMNI_GIMBAL_ONLY 0
+#endif
+constexpr bool kGimbalOnly = OMNI_GIMBAL_ONLY != 0;
 
 const osThreadAttr_t imuTaskAttribute = {.name = "imuTask",
                                          .attr_bits = osThreadDetached,
@@ -336,6 +345,43 @@ control::Motor3508* feeder_motor;
 remote::DBUS* dbus = nullptr;
 
 const float YAW_MOTOR_OFFSET = 2.417f;  // provisional forward pose: old offset + measured 94.8 deg
+// The pitch DM4310 is configured with PMAX = 12.5 rad, but Motor4310 decodes its feedback
+// with P_MAX = pi, so GetTheta() reads 12.5/pi too small. Its POS_VEL commands are plain
+// floats in real radians. Measured 2026-12-05: commanded -0.112 read back as -0.028, and
+// 54 deg of barrel swing read as 14.8 deg. Only this file rescales; the library constant
+// is shared with other robots whose motors may be set up differently.
+constexpr float PITCH_FEEDBACK_SCALE = 12.5f / PI;
+inline float PitchMotorTheta() { return gimbal_motor->GetTheta() * PITCH_FEEDBACK_SCALE; }
+
+// Pitch angles below are measured from the TOP mechanical stop. The DM4310's own zero
+// is wherever the gimbal sat at power-on, so the first arm after boot homes up against
+// the top stop (HomePitch) and records its angle. A rear counterweight lifts the barrel,
+// so the top is found reliably; going down the motor fights the counterweight, so the
+// bottom is not searched and the travel is a measured constant instead.
+// Motor angle INCREASES going up, so pitch = top - theta: 0 at the top stop, growing
+// downward (down positive, like the vision side's world pitch).
+constexpr float GIMBAL_PITCH_UP_SIGN = 1.0f;  // sign of d(motor theta) when the barrel goes up
+volatile float gimbal_pitch_top_theta = 0.0f;  // real motor rad at the top stop
+volatile bool gimbal_pitch_homed = false;
+inline float GimbalPitch() {
+  return GIMBAL_PITCH_UP_SIGN * (gimbal_pitch_top_theta - PitchMotorTheta());
+}
+// Motor target for a pitch measured from the top stop (inverse of GimbalPitch).
+inline float GimbalPitchToTheta(float pitch) {
+  return gimbal_pitch_top_theta - GIMBAL_PITCH_UP_SIGN * pitch;
+}
+// Motor travel top to bottom stop: 0.2581 rad of raw feedback * 12.5/pi, read with the
+// barrel held on each stop by hand (2026-12-05).
+constexpr float GIMBAL_PITCH_TRAVEL = 1.027f;
+// The 4310 drives the barrel directly. Phone inclinometer check (2026-12-05): level at
+// 35.2 deg of motor below the top stop and 24 deg down at the bottom stop (58.8 - 35.2 =
+// 23.6). The top stop read 30 deg up rather than 35, likely a phone reading.
+constexpr float GIMBAL_PITCH_BARREL_PER_MOTOR = 1.0f;
+// Pitch (from the top stop) with the barrel level, phone at 0 deg (2026-12-05). World
+// pitch (down positive) = (GimbalPitch() - this) * GIMBAL_PITCH_BARREL_PER_MOTOR.
+constexpr float GIMBAL_PITCH_LEVEL = 0.615f;
+// Kept between the commanded pitch and either stop.
+constexpr float GIMBAL_PITCH_STOP_MARGIN = 0.03f;
 // GM6020 voltage-mode back-EMF is ~750-900 counts per rad/s (13.33 rpm/V, 24 V at
 // 25000-30000 counts); 550 compensates 60-75% of it.
 constexpr float YAW_BACK_EMF_FF = 550.0f;
@@ -421,6 +467,20 @@ void yawTask(void* arg) {
         data[2 * i + 1] = static_cast<uint16_t>(currents[i]) & 0xff;
       }
       can->Transmit(0x1ff, data, 8);
+    }
+    // Native auto-aim: gimbal attitude at 500 Hz, sampled together with the yaw loop.
+    // The host stamps it on receipt and interpolates to each image, so the stream
+    // must stay continuous; skip it only while the IMU has nothing valid.
+    // Pitch is only absolute after homing, so nothing is sent before the first arm.
+    if (can != nullptr && yaw_motor != nullptr && gimbal_motor != nullptr && imu_ready &&
+        now - imu_update_ms <= 100 && gimbal_pitch_homed) {
+      const float gimbal_yaw = INS_angle[0] + yaw_motor->GetTheta() - YAW_MOTOR_OFFSET;
+      const float gimbal_pitch =
+          (GimbalPitch() - GIMBAL_PITCH_LEVEL) * GIMBAL_PITCH_BARREL_PER_MOTOR;
+      uint8_t quat_frame[8];
+      communication::native_aim::EncodeGimbalQuaternion(
+          quat_frame, atan2f(sinf(gimbal_yaw), cosf(gimbal_yaw)), gimbal_pitch);
+      can->Transmit(communication::native_aim::QUATERNION_CAN_ID, quat_frame, 8);
     }
     next_tick += period;
     if (static_cast<int32_t>(next_tick - osKernelGetTickCount()) <= 0)
@@ -587,6 +647,131 @@ static void VisionCanMainTaskStep(uint32_t now_ms, bool autoaim_requested) {
   }
 }
 
+namespace native_aim = communication::native_aim;
+
+// Absolute command from the vision repository's own auto-aim (standard.cpp).
+static uint8_t native_cmd_rx_data[8] = {};
+static volatile uint32_t native_cmd_rx_seq = 0;
+static native_aim::AbsoluteCommand native_cmd = {};
+static uint32_t native_cmd_ms = 0;
+static bool native_cmd_valid = false;
+constexpr uint32_t NATIVE_CMD_TIMEOUT_MS = 120;
+
+static void NativeAimCommandRxCallback(const uint8_t data[], void* args) {
+  (void)args;
+  std::memcpy(native_cmd_rx_data, data, 8);
+  __DMB();
+  ++native_cmd_rx_seq;
+}
+
+// Drives the DM4310 slowly in raw `direction` (+-1) until it stalls on a mechanical stop
+// and holds it there. The target leads the measured angle, which bounds how hard the
+// motor pushes. The lead starts small and grows only while the gimbal is not moving, so
+// lifting the barrel against gravity (it rests on the bottom stop while unpowered) does
+// not look like a stop. False if the operator disarms (swl UP) or the timeout passes.
+static bool FindPitchStop(float direction, float* stop_theta) {
+  constexpr float kSpeed = 0.6f;          // rad/s profile limit
+  constexpr float kLeadMin = 0.10f;       // rad the target leads the measurement
+  constexpr float kLeadMax = 0.40f;
+  constexpr float kLeadStep = 0.05f;      // added per kGrowMs without movement
+  constexpr uint32_t kGrowMs = 100;
+  constexpr float kStallBand = 0.01f;     // rad of movement that still counts as stalled
+  constexpr uint32_t kStallMs = 200;      // at full lead
+  constexpr uint32_t kTimeoutMs = 6000;
+  // Pushing this hard into the stop ends the search at once. Free travel takes ~2
+  // (3 for a moment at start); an earlier test pushed the top stop to 16.
+  constexpr float kStopTorque = 4.5f;
+  constexpr uint32_t kStopTorqueMs = 40;
+  uint32_t torque_ms = 0;  // when the push first exceeded kStopTorque, 0 = not now
+  control::Motor4310* motors[] = {gimbal_motor};
+  const uint32_t start = HAL_GetTick();
+  float ref_theta = PitchMotorTheta();
+  uint32_t ref_ms = start;
+  uint32_t grow_ms = start;
+  float lead = kLeadMin;
+  bool found = false;
+  while (dbus != nullptr && dbus->swl != remote::UP && HAL_GetTick() - start <= kTimeoutMs) {
+    const uint32_t now = HAL_GetTick();
+    const float theta = PitchMotorTheta();
+    if (direction * gimbal_motor->GetTorque() > kStopTorque) {
+      if (torque_ms == 0) torque_ms = now;
+      if (now - torque_ms >= kStopTorqueMs) {
+        *stop_theta = theta;
+        found = true;
+        break;
+      }
+    } else {
+      torque_ms = 0;
+    }
+    if (fabsf(theta - ref_theta) > kStallBand) {
+      ref_theta = theta;
+      ref_ms = now;
+      grow_ms = now;
+    } else if (lead < kLeadMax) {
+      if (now - grow_ms >= kGrowMs) {
+        lead = fminf(lead + kLeadStep, kLeadMax);
+        grow_ms = now;
+        ref_ms = now;  // the stall window starts once the lead is at full
+      }
+    } else if (now - ref_ms >= kStallMs) {
+      *stop_theta = theta;
+      found = true;
+      break;
+    }
+    gimbal_motor->SetOutput(theta + direction * lead, kSpeed);
+    control::Motor4310::TransmitOutput(motors, 1);
+    osDelay(2);
+  }
+  gimbal_motor->SetOutput(PitchMotorTheta(), kSpeed);
+  control::Motor4310::TransmitOutput(motors, 1);
+  return found;
+}
+
+// Finds the top stop (pitch zero). The motor must be enabled. Leaves the barrel on it.
+static bool HomePitch() {
+  float top = 0.0f;
+  if (!FindPitchStop(GIMBAL_PITCH_UP_SIGN, &top)) return false;
+  print("[PITCH] top stop at motor theta=%.3f rad\r\n", top);
+  gimbal_pitch_top_theta = top;
+  __DMB();
+  gimbal_pitch_homed = true;
+  return true;
+}
+
+// Takes the newest 0xFF frame and sends 0x101 (~50 Hz while armed, 10 Hz otherwise,
+// following the main loop). Returns whether a controlling command is fresh.
+static bool NativeAimMainTaskStep(uint32_t now_ms, bool autoaim_requested) {
+  static uint32_t last_seq = 0;
+  static uint32_t last_speed_ms = 0;
+
+  if (native_cmd_rx_seq != last_seq) {
+    uint8_t buf[8];
+    taskENTER_CRITICAL();
+    std::memcpy(buf, native_cmd_rx_data, 8);
+    last_seq = native_cmd_rx_seq;
+    taskEXIT_CRITICAL();
+    native_cmd = native_aim::DecodeAbsoluteCommand(buf);
+    native_cmd_ms = now_ms;
+    // Outside +-pi or NaN means a broken sender: treat as "no target".
+    native_cmd_valid = native_cmd.control && fabsf(native_cmd.yaw) <= 3.2f &&
+                       fabsf(native_cmd.pitch) <= 1.6f;
+  }
+
+  if (now_ms - last_speed_ms >= 20) {
+    last_speed_ms = now_ms;
+    const float bullet_speed = (referee && referee->connection_flag_)
+                                   ? referee->shoot_data.initial_speed
+                                   : 0.0f;  // the host substitutes 23 m/s below 14
+    uint8_t frame[8];
+    native_aim::EncodeBulletSpeed(
+        frame, bullet_speed,
+        autoaim_requested ? native_aim::Mode::AUTO_AIM : native_aim::Mode::IDLE);
+    can->Transmit(native_aim::BULLET_SPEED_CAN_ID, frame, 8);
+  }
+
+  return native_cmd_valid && now_ms - native_cmd_ms <= NATIVE_CMD_TIMEOUT_MS;
+}
+
 void RM_RTOS_Init() {
   print_use_uart(&huart7);
 
@@ -601,6 +786,9 @@ void RM_RTOS_Init() {
   RM_ASSERT_EQ(can->RegisterRxCallback(vision_can::RELATIVE_OBS_CAN_ID,
                                        VisionRelativeRxCallback, nullptr),
                0, "Cannot register vision RELATIVE callback");
+  RM_ASSERT_EQ(can->RegisterRxCallback(native_aim::ABSOLUTE_CMD_CAN_ID,
+                                       NativeAimCommandRxCallback, nullptr),
+               0, "Cannot register native aim command callback");
 
   /* rx_id = Master id
    * tx_id = CAN id
@@ -778,13 +966,10 @@ void RM_RTOS_Default_Task(const void* args) {
   const float YAW_MAX_LEAD = 1.2f;    // max rad the target may lead the measured yaw (allows full torque up to 24000)
   const float YAW_SPIN_MAX_LEAD = 2.5f;  // spin-mode bound, kept clear of the +-pi wrap
 
-  // Pitch limits: looking towards the motor shaft from outside, clockwise rotation moves gimbal DOWN,
-  // counter-clockwise rotation moves gimbal UP. Upwards is MORE NEGATIVE.
-  // Rest position at startup is zeroed at the lower mechanical stop (0.0 rad).
-  // GIMBAL_PITCH_MAX is slightly below 0 (-0.05 rad / ~ -2.9 deg) to keep off the lower mechanical rest stop.
-  // GIMBAL_PITCH_MIN is the upward pitch limit (-0.75 rad / ~ -43 deg).
-  const float GIMBAL_PITCH_MIN = -0.75f;
-  const float GIMBAL_PITCH_MAX = -0.05f;
+  // Pitch is measured from the top stop (see GimbalPitch), so the range is
+  // [margin, travel - margin]; the top stop is found by homing on the first arm.
+  const float GIMBAL_PITCH_MIN = GIMBAL_PITCH_STOP_MARGIN;
+  const float GIMBAL_PITCH_MAX = GIMBAL_PITCH_TRAVEL - GIMBAL_PITCH_STOP_MARGIN;
 
   /* Use SetZeroPos if you want to set current motor position as zero position. If uncommented, the
    * zero position is the zero position set before */
@@ -810,7 +995,6 @@ void RM_RTOS_Default_Task(const void* args) {
 
   uint32_t last_ms = HAL_GetTick();
   int print_count = 0;
-  // Artificially push slightly negative (-0.05 rad) to lift off the mechanical rest stop (0.0 rad)
   float gimbal_pos = GIMBAL_PITCH_MAX;
   float desired_yaw = 0.0f;
   float desired_pitch = 0.0f;
@@ -866,6 +1050,7 @@ void RM_RTOS_Default_Task(const void* args) {
     const bool rc_active = rc_link && rc_armed;
     bool autoaim_requested = rc_active && dbus->swr == remote::UP;
     VisionCanMainTaskStep(HAL_GetTick(), autoaim_requested);
+    const bool native_locked = NativeAimMainTaskStep(HAL_GetTick(), autoaim_requested);
 
     float vel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -947,13 +1132,24 @@ void RM_RTOS_Default_Task(const void* args) {
       continue;
     } else {
       if (!enabled) {
-        print("Enabled \r\n");
+        print(kGimbalOnly ? "Enabled (GIMBAL-ONLY build: chassis/shooter off)\r\n"
+                          : "Enabled \r\n");
         persistent_events.Add(EV_ARM, 0);
         for (auto& pid : chassis_pid) pid.Reset();
         gimbal_motor->MotorEnable();
-        float cur_pitch = gimbal_motor->GetTheta();
-        gimbal_pos = clip<float>(cur_pitch < GIMBAL_PITCH_MAX ? cur_pitch : GIMBAL_PITCH_MAX,
-                                 GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
+        if (!gimbal_pitch_homed) {
+          // Absolute pitch needs the top stop; the 4310 zero is the power-on pose.
+          osDelay(20);
+          print("[PITCH] homing: up to the top stop\r\n");
+          if (HomePitch()) {
+            print("[PITCH] homed, range %.3f..%.3f rad\r\n", GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
+          } else {
+            // Pitch stays unpowered until the next arm retries; the rest keeps running.
+            gimbal_motor->MotorDisable();
+            print("[PITCH] homing FAILED or aborted: pitch disabled, disarm and re-arm to retry\r\n");
+          }
+        }
+        gimbal_pos = clip<float>(GimbalPitch(), GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
         yaw_target = INS_angle[0] + yaw_motor->GetTheta() - YAW_MOTOR_OFFSET;
         osDelay(100);
         // Drop the arm-up window: everything that arrived while the motors were being
@@ -997,11 +1193,9 @@ void RM_RTOS_Default_Task(const void* args) {
       if (!last_gimbal_pmm_power) {
         last_gimbal_pmm_power = true;
         print(">>> [PMM] Gimbal power RESTORED - re-enabling gimbal & yaw <<<\r\n");
-        if (enabled) {
+        if (enabled && gimbal_pitch_homed) {
           gimbal_motor->MotorEnable();
-          float cur_pitch = gimbal_motor->GetTheta();
-          gimbal_pos = clip<float>(cur_pitch < GIMBAL_PITCH_MAX ? cur_pitch : GIMBAL_PITCH_MAX,
-                                   GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
+          gimbal_pos = clip<float>(GimbalPitch(), GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
           yaw_target = INS_angle[0] + yaw_motor->GetTheta() - YAW_MOTOR_OFFSET;
         }
       }
@@ -1031,7 +1225,7 @@ void RM_RTOS_Default_Task(const void* args) {
     constexpr float SPIN_WHEEL_LIMIT = 40.0f;
     const float AUTO_SPIN_SPEED = buffer_fresh ? SPIN_WHEEL_LIMIT : 20.0f;  // wheel rad/s
     // Spin while swr is DOWN; leaving DOWN coasts down at the release rate.
-    const bool spin_requested = dbus->swr == remote::DOWN;
+    const bool spin_requested = !kGimbalOnly && dbus->swr == remote::DOWN;
     // Fixed-rate spin entry/release (wheel rad/s^2) and incremental view-offset changes.
     const float spin_goal = spin_requested ? AUTO_SPIN_SPEED : 0.0f;
     const float spin_step = (spin_requested ? 40.0f : 80.0f) * dt;  // release: 40 -> 0 in 0.5 s
@@ -1084,12 +1278,14 @@ void RM_RTOS_Default_Task(const void* args) {
     float yaw_omega = clip<float>(-ch2_raw / 660.0f * 10.0f, -10.0f, 10.0f);  // yaw (slower)
 
     bool vision_locked = (now_ms - vision_last_obs_ms <= 120);
+    // Either vision path holding a target takes the gimbal from the operator.
+    const bool aim_locked = native_locked || vision_locked;
     float gimbal_vel = 0.0f;
 
     // Mouse steps are counted as angle increments (no dt). They are only applied
     // while the outputs are enabled and while autoaim does not own a locked gimbal;
     // the displacement has already been consumed above either way.
-    const bool mouse_active = autoaim_requested ? !vision_locked : true;
+    const bool mouse_active = autoaim_requested ? !aim_locked : true;
     const omni::MouseGimbalStep mouse_step =
         omni::ComputeMouseGimbalStep(mouse_delta.x, mouse_delta.y, enabled, mouse_active);
 
@@ -1103,13 +1299,27 @@ void RM_RTOS_Default_Task(const void* args) {
         autoaim_active = true;
       }
 
-      if (vision_obs_fresh && vision_locked) {
+      if (native_locked) {
+        // Native auto-aim sends the final world-frame aim point (prediction and
+        // ballistics included), so it is applied directly; the yaw loop and the 4310
+        // profile do the tracking. Its yaw is the same field-reference yaw the 0x100
+        // quaternion reports.
+        yaw_target = native_cmd.yaw;
+        gimbal_pos = clip<float>(native_cmd.pitch / GIMBAL_PITCH_BARREL_PER_MOTOR + GIMBAL_PITCH_LEVEL, GIMBAL_PITCH_MIN,
+                                 GIMBAL_PITCH_MAX);
+        desired_yaw = yaw_target;
+        desired_pitch = gimbal_pos;
+        gimbal_vel = 0.0f;
+        vision_obs_fresh = false;
+      } else if (vision_obs_fresh && vision_locked) {
         desired_yaw = gimbal_yaw_measured_in_field_reference + latest_vision_obs.delta_yaw;
         desired_pitch = clip<float>(gimbal_pos + latest_vision_obs.delta_pitch, GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
         vision_obs_fresh = false;
       }
 
-      if (vision_locked) {
+      if (native_locked) {
+        // Already set above; no smoothing and no operator input on top.
+      } else if (vision_locked) {
         float yaw_err = atan2f(sinf(desired_yaw - yaw_target), cosf(desired_yaw - yaw_target));
         yaw_target += AUTOAIM_YAW_SMOOTH * yaw_err;
         gimbal_pos += AUTOAIM_PITCH_SMOOTH * (desired_pitch - gimbal_pos);
@@ -1160,9 +1370,7 @@ void RM_RTOS_Default_Task(const void* args) {
     // If gimbal power is cut on PMM, software disable yaw output and hold tracking
     if (!gimbal_pmm_power || !imu_ready || HAL_GetTick() - imu_update_ms > 100) {
       yaw_target = INS_angle[0] + yaw_motor->GetTheta() - YAW_MOTOR_OFFSET;
-      float cur_pitch = gimbal_motor->GetTheta();
-      gimbal_pos = clip<float>(cur_pitch < GIMBAL_PITCH_MAX ? cur_pitch : GIMBAL_PITCH_MAX,
-                               GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
+      gimbal_pos = clip<float>(GimbalPitch(), GIMBAL_PITCH_MIN, GIMBAL_PITCH_MAX);
     }
 
     // Preserve gimbal-relative control; compensate the chassis orientation by 90 degrees.
@@ -1280,7 +1488,7 @@ void RM_RTOS_Default_Task(const void* args) {
     // swl == DOWN enables flywheels (provided shooter PMM power is active);
     // swl != DOWN or shooter PMM power cut disables them and applies smooth viscous braking
     const float FLYWHEEL_TARGET_SPEED = 750.0f;
-    if (dbus->swl == remote::DOWN && shooter_pmm_power) {
+    if (!kGimbalOnly && dbus->swl == remote::DOWN && shooter_pmm_power) {
       if (!flywheel_enabled) {
         flywheel_enabled = true;
         left_flywheel_pid_.Reset();
@@ -1344,9 +1552,9 @@ void RM_RTOS_Default_Task(const void* args) {
     // - In steady state, locks right onto 80 rad/s with ~1100 counts.
     // Feeder triggered by Mouse Left Click or Keyboard F / E
     // Dial firing disabled until actual center/direction is measured on this DT7.
-    bool feeder_requested = dbus->mouse.l ||
-                            dbus->keyboard.bit.F ||
-                            dbus->keyboard.bit.E;
+    bool feeder_requested = !kGimbalOnly && (dbus->mouse.l ||
+                                             dbus->keyboard.bit.F ||
+                                             dbus->keyboard.bit.E);
 
     // Referee System Regulation: Barrel Heat Limit & Shooter Power Protection (RMUL Rule 3.3.1.3)
     // Each 17mm projectile adds 10 heat.
@@ -1450,7 +1658,7 @@ void RM_RTOS_Default_Task(const void* args) {
     float log_wheel_omega[4] = {};
     float log_wheel_output[4] = {};
     for (int i = 0; i < 4; ++i) {
-      if (!chassis_pmm_power || !chassis_feedback_fresh) {
+      if (kGimbalOnly || !chassis_pmm_power || !chassis_feedback_fresh) {
         chassis_pid[i].Reset();
         chassis_speed_setpoint[i] = 0.0f;
         chassis_filtered_setpoint[i] = 0.0f;
@@ -1492,7 +1700,13 @@ void RM_RTOS_Default_Task(const void* args) {
     // DM4310 in POS_VEL mode: 2nd argument is velocity limit (rad/s) for profile position tracking.
     // Must be positive non-zero so motor tracks gimbal_pos whether commanded by mouse, stick, or autoaim.
     const float GIMBAL_PITCH_TRACKING_VEL = 20.0f;
-    gimbal_motor->SetOutput(gimbal_pos, GIMBAL_PITCH_TRACKING_VEL);
+    gimbal_motor->SetOutput(GimbalPitchToTheta(gimbal_pos), GIMBAL_PITCH_TRACKING_VEL);
+    if (kGimbalOnly) {
+      // Not even the flywheel coast-down brake: shooter motors stay unpowered.
+      left_flywheel_output = 0;
+      right_flywheel_output = 0;
+      feeder_output = 0;
+    }
     flywheel_motor[0]->SetOutput(left_flywheel_output);
     flywheel_motor[1]->SetOutput(right_flywheel_output);
     feeder_motor->SetOutput(feeder_output);
@@ -1507,7 +1721,7 @@ void RM_RTOS_Default_Task(const void* args) {
     command.updated_ms = HAL_GetTick();
     PublishYawCommand(command);
     control::MotorCANBase::TransmitOutput(chassis_container, 4);
-    if (gimbal_pmm_power) {
+    if (gimbal_pmm_power && gimbal_pitch_homed) {
       control::Motor4310::TransmitOutput(gimbal_container, 1);
     }
 

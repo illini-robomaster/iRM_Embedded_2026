@@ -6,10 +6,13 @@
 namespace communication {
 namespace vision_can {
 
-// CAN IDs from vision-embedded-can-protocol.md
-constexpr uint16_t HELLO_CAN_ID = 0x310;         // Embedded -> Vision
-constexpr uint16_t HELLO_ACK_CAN_ID = 0x311;     // Vision -> Embedded
-constexpr uint16_t CONTROL_CAN_ID = 0x312;       // Embedded -> Vision
+// CAN IDs shared with the Jetson config (relative_boot.yaml: vision_*_canid, relative_canid).
+// The handshake IDs sit below the motor IDs (0x1FF..0x208) on purpose: eight motors
+// reporting at 1 kHz fill a 1 Mbps bus, and a lower ID wins arbitration, so the old
+// 0x310..0x312 never got through once the motors were up. Change both sides together.
+constexpr uint16_t HELLO_CAN_ID = 0x0F0;         // Embedded -> Vision
+constexpr uint16_t HELLO_ACK_CAN_ID = 0x0F1;     // Vision -> Embedded
+constexpr uint16_t CONTROL_CAN_ID = 0x0F2;       // Embedded -> Vision
 constexpr uint16_t RELATIVE_OBS_CAN_ID = 0x0FE;  // Vision -> Embedded
 
 constexpr uint8_t PROTOCOL_VERSION = 0x01;
@@ -26,7 +29,7 @@ enum class Color : uint8_t {
   BLUE = 2,
 };
 
-// Encode HELLO frame (0x310)
+// Encode HELLO frame (HELLO_CAN_ID)
 // Layout: [0x01, 0x01, session_BE (4 bytes), 0x00, 0x00]
 inline void EncodeHello(uint8_t out[CAN_DLC], uint32_t session_id) {
   out[0] = 0x01;
@@ -39,7 +42,7 @@ inline void EncodeHello(uint8_t out[CAN_DLC], uint32_t session_id) {
   out[7] = 0x00;
 }
 
-// Decode HELLO_ACK frame (0x311)
+// Decode HELLO_ACK frame (HELLO_ACK_CAN_ID)
 // Layout: [0x02, 0x01, session_BE (4 bytes), status, 0x00]
 inline bool DecodeHelloAck(const uint8_t in[CAN_DLC], uint32_t* session_id, Status* status) {
   if (in[0] != 0x02 || in[1] != PROTOCOL_VERSION) {
@@ -57,7 +60,7 @@ inline bool DecodeHelloAck(const uint8_t in[CAN_DLC], uint32_t* session_id, Stat
   return true;
 }
 
-// Encode CONTROL frame (0x312)
+// Encode CONTROL frame (CONTROL_CAN_ID)
 // Layout: [0x03, 0x01, session_BE (4 bytes), flags, sequence]
 // flags: Bit 0: enable; Bits 1-3: target color (1 = RED, 2 = BLUE)
 inline void EncodeControl(uint8_t out[CAN_DLC], uint32_t session_id, bool enable, Color target_color, uint8_t sequence) {

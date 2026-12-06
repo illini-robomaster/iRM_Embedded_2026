@@ -35,6 +35,7 @@
 #include <type_traits>
 
 #include "MahonyAHRS.h"
+#include "gyro_bias_estimator.h"
 #include "board_state_can_protocol.h"
 #include "vision_can_protocol.h"
 #include "bsp_imu.h"
@@ -88,6 +89,9 @@ static float quat[4] = {1.0f, 0.0f, 0.0f, 0.0f};
 static float INS_angle[3] = {0.0f, 0.0f, 0.0f};  // yaw, pitch, roll
 static volatile uint32_t imu_update_ms = 0;
 static volatile bool imu_ready = false;
+// Gyro bias: without it the heading drifted 0.11 deg/s (no magnetometer, Mahony Ki = 0).
+// imu_ready waits for the start-up bias (1 s still, at most 5 s).
+static imu::GyroBiasEstimator gyro_bias;
 
 /**
  * @brief IMU Gyroscope interrupt handler class
@@ -135,10 +139,14 @@ void imuTask(void* arg) {
     if (flags & IMU_RX_SIGNAL) {
       bmi088->Read(gyro, accel, &temp);
 
-      // BMI088_GYRO_SEN already converts raw gyro readings to rad/s.
-      float gx_rad = gyro[0];
-      float gy_rad = gyro[1];
-      float gz_rad = gyro[2];
+      // BMI088_GYRO_SEN already converts raw gyro readings to rad/s. Gyro ODR is 1 kHz,
+      // as MahonyAHRS's sampleFreq assumes.
+      gyro_bias.Update(gyro, accel, 0.001f);
+      float corrected[3];
+      gyro_bias.Correct(gyro, corrected);
+      float gx_rad = corrected[0];
+      float gy_rad = corrected[1];
+      float gz_rad = corrected[2];
 
       MahonyAHRSupdateIMU(quat, gx_rad, gy_rad, gz_rad,
                           accel[0], accel[1], accel[2]);
@@ -148,8 +156,8 @@ void imuTask(void* arg) {
       INS_angle[1] = asinf(2.0f * (quat[0] * quat[2] - quat[3] * quat[1]));          // pitch
       INS_angle[2] = atan2f(2.0f * (quat[0] * quat[1] + quat[2] * quat[3]),
                             1.0f - 2.0f * (quat[1] * quat[1] + quat[2] * quat[2]));  // roll
-      imu_ready = true;
       imu_update_ms = HAL_GetTick();
+      if (gyro_bias.initialized()) imu_ready = true;
     }
   }
 }
